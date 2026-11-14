@@ -6096,6 +6096,115 @@ def find_thread_proposals(scope: str, theme_id: str = None, job_id: str = None):
         raise
 
 
+STANDING_QUESTIONS_PROMPT_VERSION = "standing-questions-v1"
+
+
+@app.function(image=image, secrets=[my_secret], timeout=3600, cpu=2)
+def load_standing_questions(plan: dict, dry_run: bool = True):
+    """Load an editor-approved set of standing questions (Nov 13). Craig read a dry run of broad questions per theme with
+    every unthreaded perspective sorted into its best one, and approved the list. This creates the themes and questions
+    that do not exist yet and files each assignment as a thread suggestion; questions marked auto go through the usual
+    automatic placing (fit 0.70 or higher, confirmed speaker, clean editor screen), which Done automatically can undo.
+    plan: themes [{name, summary}], questions [{key, theme, question_text, summary, existing_id, auto}],
+    assignments [{q, kind, id, fit_score, reason}]. Each perspective is checked again here, so anything threaded or
+    mapped since the dry run is left alone. dry_run reports what would happen and writes nothing."""
+    from supabase import create_client
+
+    supabase = create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_KEY"])
+    reviewer = autopilot_editor_id(supabase)
+    now = utcnow_iso()
+    clean = lambda v: " ".join(str(v or "").split())
+    report = {"dry_run": dry_run, "themes_created": [], "questions_created": [], "suggested": 0, "auto_accepted": 0, "skipped": {}, "by_question": {}}
+    skip = lambda why: report["skipped"].__setitem__(why, report["skipped"].get(why, 0) + 1)
+
+    themes = {t["name"].casefold(): t for t in supabase.table("conversation_themes").select("id,name,publication_status").execute().data or []}
+    for t in plan["themes"]:
+        name, summary = clean(t["name"]), clean(t["summary"])
+        have = themes.get(name.casefold())
+        if have:
+            if have["publication_status"] != "published":
+                raise ValueError(f'The theme "{name}" exists but is not published')
+            continue
+        report["themes_created"].append(name)
+        if dry_run:
+            themes[name.casefold()] = {"id": None, "name": name}
+            continue
+        registry = supabase.table("adtech_theme_registry").select("id,canonical_name,status").limit(1000).execute().data or []
+        if not any(normalize_directory_value(r.get("canonical_name")) == normalize_directory_value(name) for r in registry):
+            record = prepare_theme_registry_record(registry, name, summary, [summary],
+                ["Incidental mentions without a substantive connection to this theme."], activate=True)
+            record.update({"reviewed_by": reviewer, "reviewed_at": now, "metadata": {"created_from_standing_questions": True, "created_active": True}})
+            supabase.table("adtech_theme_registry").insert(record).execute()
+        themes[name.casefold()] = supabase.table("conversation_themes").insert({"slug": _slugify(name), "name": name, "summary": summary,
+            "publication_status": "published", "reviewed_by": reviewer, "reviewed_at": now}).execute().data[0]
+
+    all_questions = supabase.table("conversation_questions").select("id,theme_id,question_text,publication_status").execute().data or []
+    target = {}
+    for q in plan["questions"]:
+        theme, text = themes[clean(q["theme"]).casefold()], clean(q["question_text"])
+        have = next((x for x in all_questions if x["id"] == q.get("existing_id")), None) or next(
+            (x for x in all_questions if theme["id"] and x["theme_id"] == theme["id"] and x["question_text"].casefold() == text.casefold()), None)
+        if have and have["publication_status"] != "published":
+            raise ValueError(f'The question "{text}" exists but is not published')
+        if not have:
+            report["questions_created"].append(text)
+            have = {"id": None, "theme_id": theme["id"]} if dry_run else supabase.table("conversation_questions").insert({
+                "theme_id": theme["id"], "slug": _slugify(text), "question_text": text, "summary": clean(q.get("summary")) or text,
+                "publication_status": "published", "reviewed_by": reviewer, "reviewed_at": now}).execute().data[0]
+        target[q["key"]] = {"id": have["id"], "theme_id": have["theme_id"], "text": text, "auto": bool(q.get("auto"))}
+
+    # the state today, not the state when the dry run was read
+    threaded = {l["quote_id"] for l in _select_all(lambda: supabase.table("conversation_take_links").select("quote_id"))}
+    published = {r["id"]: r for r in _select_all(lambda: supabase.table("reader_perspectives_v1").select("id,text,speaker_name").order("id"))}
+    staged = {r["id"]: r for r in _select_all(lambda: supabase.table("test_quotes").select("id,quote_text,speaker_name,mapping_review_status")
+                                                .eq("approval_status", "approved").order("id"))}
+    prior = {(r["question_id"], r.get("quote_id") or r.get("test_quote_id"))
+             for r in _select_all(lambda: supabase.table("thread_match_suggestions").select("question_id,quote_id,test_quote_id"))}
+    inserted = {}
+    for a in plan["assignments"]:
+        t = target.get(a["q"])
+        if not t:
+            skip("question held back"); continue
+        if a["kind"] == "published":
+            row = published.get(a["id"])
+            if not row or a["id"] in threaded:
+                skip("already in a thread or no longer published"); continue
+            text = row["text"]
+        else:
+            row = staged.get(a["id"])
+            if not row or row.get("mapping_review_status") == "approved":
+                skip("already mapped or no longer approved"); continue
+            text = row["quote_text"]
+        if t["id"] and (t["id"], a["id"]) in prior:
+            skip("already suggested or dismissed for this thread"); continue
+        report["suggested"] += 1
+        stats = report["by_question"].setdefault(t["text"], {"suggested": 0, "auto_accepted": 0})
+        stats["suggested"] += 1
+        if dry_run:
+            continue
+        try:
+            made = _retry(lambda: supabase.table("thread_match_suggestions").insert({
+                "theme_id": t["theme_id"], "question_id": t["id"], "fit_score": round(float(a["fit_score"]), 3), "reason": clean(a["reason"])[:400],
+                "quote_id": a["id"] if a["kind"] == "published" else None, "test_quote_id": a["id"] if a["kind"] == "staged" else None,
+                "model": os.environ.get("OPENAI_EDITORIAL_MODEL", "gpt-5.6-sol"), "prompt_version": STANDING_QUESTIONS_PROMPT_VERSION}).execute()).data or [{}]
+        except Exception as exc:
+            print(f"standing question suggestion skipped ({a['id']}): {exc}")
+            report["suggested"] -= 1; stats["suggested"] -= 1; skip("could not be saved")
+            continue
+        inserted.setdefault(a["q"], []).append({"kind": a["kind"], "id": a["id"], "fit_score": a["fit_score"], "match_id": made[0].get("id"),
+                                                "theme_id": t["theme_id"], "text": text, "speaker_name": row.get("speaker_name")})
+    # one thread at a time, so the editor screen reads a set small enough to answer in full
+    for key, rows in inserted.items():
+        if not target[key]["auto"] or not reviewer:
+            continue
+        done = auto_accept_thread_matches(supabase, rows, reviewer).get("auto_accepted", 0)
+        report["auto_accepted"] += done
+        report["by_question"][target[key]["text"]]["auto_accepted"] = done
+    print(f"AUDIT standing_questions_loaded dry_run={dry_run} themes={len(report['themes_created'])} questions={len(report['questions_created'])} "
+          f"suggested={report['suggested']} auto_accepted={report['auto_accepted']} by={reviewer}")
+    return report
+
+
 def _slugify(text):
     base = re.sub(r"[^a-z0-9]+", "-", str(text or "").lower()).strip("-")[:80]
     return f"{base}-{hashlib.md5(' '.join(str(text or '').split()).lower().encode()).hexdigest()[:8]}"
