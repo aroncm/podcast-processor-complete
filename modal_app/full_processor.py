@@ -5705,10 +5705,28 @@ def _select_all(query_builder, page=500):
         start += page
 
 
+def threaded_elsewhere(supabase, kind, row_id, question_id):
+    """One perspective, one thread (Craig, Nov 14). The question of the other thread this perspective is already in or
+    mapped to, or None when it is free to join this one."""
+    if kind == "published":
+        rows = supabase.table("conversation_take_links").select("question_id").eq("quote_id", row_id).neq("question_id", question_id).limit(1).execute().data or []
+        if not rows:
+            return None
+        q = supabase.table("conversation_questions").select("question_text").eq("id", rows[0]["question_id"]).limit(1).execute().data or []
+        return q[0]["question_text"] if q else "another thread"
+    rows = supabase.table("test_quotes").select("mapping_review_status,proposed_question_text").eq("id", row_id).limit(1).execute().data or []
+    if not rows or rows[0].get("mapping_review_status") != "approved":
+        return None
+    here = supabase.table("conversation_questions").select("question_text").eq("id", question_id).limit(1).execute().data or []
+    same = here and str(here[0]["question_text"]).strip().casefold() == str(rows[0].get("proposed_question_text") or "").strip().casefold()
+    return None if same else (rows[0].get("proposed_question_text") or "another thread")
+
+
 def thread_match_candidates(supabase, question_id):
-    """Published perspectives not yet in the thread, plus approved takes awaiting publication without an approved
-    mapping. Anything already suggested for this thread (including dismissed) is never offered again."""
-    placed = {r["quote_id"] for r in _select_all(lambda: supabase.table("conversation_take_links").select("quote_id").eq("question_id", question_id))}
+    """Published perspectives not yet in ANY thread (Nov 14: one perspective, one thread), plus approved takes awaiting
+    publication without an approved mapping. Anything already suggested for this thread (including dismissed) is never
+    offered again."""
+    placed = {r["quote_id"] for r in _select_all(lambda: supabase.table("conversation_take_links").select("quote_id"))}
     prior = _select_all(lambda: supabase.table("thread_match_suggestions").select("quote_id,test_quote_id").eq("question_id", question_id))
     prior_published = {r["quote_id"] for r in prior if r.get("quote_id")}
     prior_staged = {r["test_quote_id"] for r in prior if r.get("test_quote_id")}
@@ -5733,6 +5751,13 @@ def thread_match_candidates(supabase, question_id):
     for index, candidate in enumerate(candidates, start=1):
         candidate["key"] = f"P{index}"
     return candidates
+
+
+def taken_perspectives(supabase):
+    """Ids of every perspective that already has a thread: published ones placed in one, approved ones mapped to one."""
+    placed = {r["quote_id"] for r in _select_all(lambda: supabase.table("conversation_take_links").select("quote_id"))}
+    mapped = {r["id"] for r in _select_all(lambda: supabase.table("test_quotes").select("id").eq("approval_status", "approved").eq("mapping_review_status", "approved"))}
+    return placed | mapped
 
 
 def thread_mapped_takes(supabase, theme_name, question_text, fields="id"):
@@ -5959,7 +5984,7 @@ def thread_pool_stats(supabase, theme_id=None):
     """What the AI reads, and what it cannot read yet, for Discover (whole library) or one theme."""
     published = _select_all(lambda: supabase.table("reader_perspectives_v1").select("id,guest_id,speaker_name").order("id"))
     placements = _select_all(lambda: supabase.table("reader_placements_v1").select("quote_id,theme_id"))
-    placed = {p["quote_id"] for p in placements if theme_id is None or p["theme_id"] == theme_id}
+    placed = {p["quote_id"] for p in placements}  # Nov 14: in any thread, since a perspective has one thread
     waiting = [p for p in published if p["id"] not in placed]
     count = lambda q: q.limit(1).execute().count or 0
     approved = count(supabase.table("test_quotes").select("id", count="exact").eq("approval_status", "approved"))
@@ -5978,10 +6003,11 @@ def thread_pool_stats(supabase, theme_id=None):
 
 
 def discovery_candidates(supabase, theme_id=None):
-    """Perspectives (and approved, unpublished takes without an approved mapping) not yet in any thread, or, for a
-    theme scan, not yet in that theme. Newest first, capped."""
+    """Perspectives (and approved, unpublished takes without an approved mapping) not yet in any thread. Newest first,
+    capped. A theme scan reads the same pool (Nov 14: a perspective has one thread, so one already threaded in another
+    theme is not offered again)."""
     links = _select_all(lambda: supabase.table("conversation_take_links").select("quote_id,theme_id"))
-    placed = {l["quote_id"] for l in links if theme_id is None or l["theme_id"] == theme_id}
+    placed = {l["quote_id"] for l in links}
     published = _select_all(lambda: supabase.table("reader_perspectives_v1").select(
         "id,text,speaker_name,speaker_title,speaker_company,podcast_name,episode_date,published_at").order("id"))
     staged = _select_all(lambda: supabase.table("test_quotes").select(
@@ -7420,6 +7446,10 @@ def auto_accept_thread_matches(supabase, inserted, reviewer_id):
     except Exception:
         return {"auto_accepted": 0, "note": "auto-accept migration not applied"}
     picks = [m for m in picks if perspective_speaker_check(supabase, m["kind"], m["id"])]
+    # Nov 14: one perspective, one thread. The question comes from the suggestion itself.
+    asked = {r["id"]: r["question_id"] for r in (supabase.table("thread_match_suggestions").select("id,question_id")
+             .in_("id", [m["match_id"] for m in picks]).execute().data or [])} if picks else {}
+    picks = [m for m in picks if asked.get(m["match_id"]) and not threaded_elsewhere(supabase, m["kind"], m["id"], asked[m["match_id"]])]
     if not picks:
         return {"auto_accepted": 0}
     rows = [{"id": m["match_id"], "quote_text": m["text"], "speaker_name": m.get("speaker_name")} for m in picks]
@@ -13249,7 +13279,9 @@ def fastapi_app():
         questions = [q for q in (supabase.table("conversation_questions").select("id,theme_id,question_text,summary,updated_at")
                      .eq("publication_status", "published").execute().data or []) if q["theme_id"] in themes]
         links = _select_all(lambda: supabase.table("reader_placements_v1").select("question_id"))
-        pending = _select_all(lambda: supabase.table("thread_match_suggestions").select("question_id").eq("status", "suggested"))
+        taken = taken_perspectives(supabase)
+        pending = [r for r in _select_all(lambda: supabase.table("thread_match_suggestions").select("question_id,quote_id,test_quote_id").eq("status", "suggested"))
+                   if (r.get("quote_id") or r.get("test_quote_id")) not in taken]
         fold = lambda v: " ".join(str(v or "").casefold().split())
         waiting = {}
         for r in _select_all(lambda: supabase.table("test_quotes").select(PUBLISH_FIELDS).eq("approval_status", "approved").eq("mapping_review_status", "approved")):
@@ -13295,6 +13327,9 @@ def fastapi_app():
         supabase = service_client()
         suggestions = (supabase.table("thread_match_suggestions").select("id,quote_id,test_quote_id,fit_score,reason,created_at")
                        .eq("question_id", question_id).eq("status", "suggested").order("fit_score", desc=True).execute().data or [])
+        # Nov 14: one perspective, one thread. A suggestion whose perspective has since joined another thread is not shown.
+        taken = taken_perspectives(supabase)
+        suggestions = [s for s in suggestions if (s.get("quote_id") or s.get("test_quote_id")) not in taken]
         pub_ids = [s["quote_id"] for s in suggestions if s.get("quote_id")]
         staged_ids = [s["test_quote_id"] for s in suggestions if s.get("test_quote_id")]
         pub = {r["id"]: r for r in (supabase.table("reader_perspectives_v1").select(
@@ -13459,11 +13494,14 @@ def fastapi_app():
     @web_app.post("/thread-matches/{match_id}/accept")
     async def accept_thread_match_endpoint(match_id: str, admin=Depends(require_admin)):
         supabase = service_client()
-        rows = supabase.table("thread_match_suggestions").select("quote_id,test_quote_id").eq("id", match_id).limit(1).execute().data or []
+        rows = supabase.table("thread_match_suggestions").select("quote_id,test_quote_id,question_id").eq("id", match_id).limit(1).execute().data or []
         if rows:
             kind, row_id = ("published", rows[0]["quote_id"]) if rows[0].get("quote_id") else ("staged", rows[0]["test_quote_id"])
             if not perspective_speaker_check(supabase, kind, row_id):
                 return JSONResponse(status_code=422, content={"success": False, "error": "Fix the speaker first: link this perspective to a real person in the directory (Edit)."})
+            other = threaded_elsewhere(supabase, kind, row_id, rows[0]["question_id"])
+            if other:
+                return JSONResponse(status_code=422, content={"success": False, "error": f"This perspective is already in another thread: “{other}”. A perspective has one thread; remove it there first to move it here."})
         try:
             result = service_client().rpc("accept_thread_match", {"p_match_id": match_id, "p_reviewer_id": admin["id"]}).execute()
             if rows and rows[0].get("quote_id"):
@@ -14152,6 +14190,9 @@ def fastapi_app():
         for m in chosen:
             if not perspective_speaker_check(supabase, m["kind"], m["id"]):
                 errors.append(f"Fix the speaker first for “{str(m.get('reason') or m['id'])[:60]}”")
+                continue
+            if threaded_elsewhere(supabase, m["kind"], m["id"], question["id"]):
+                errors.append(f"Already in another thread: “{str(m.get('reason') or m['id'])[:60]}”")
                 continue
             field = "quote_id" if m["kind"] == "published" else "test_quote_id"
             existing = supabase.table("thread_match_suggestions").select("id,status").eq("question_id", question["id"]).eq(field, m["id"]).limit(1).execute().data or []
