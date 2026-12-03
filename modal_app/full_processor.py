@@ -6231,6 +6231,270 @@ def load_standing_questions(plan: dict, dry_run: bool = True):
     return report
 
 
+# ---------------------------------------------------------------- nightly thread sorter (Craig, Dec 3, 2026)
+# Craig's editorial job is approving the take; finding its thread is ours. Every night each perspective that is in no
+# thread (live ones, and approved takes not yet published) gets a theme (one cheap call per batch) and is scored
+# against that theme's standing questions with the same rubric the thread finder uses, so 0.70 means what it meant
+# when Craig accepted 57 of 57 suggestions at that fit. The best question at 0.70 or higher is placed through the
+# usual automatic path (verified speaker, clean editor screen, one perspective one thread, Done automatically undoes
+# it). Then every approved take with nothing left to fix is published. An approved take that no question fits is
+# published at the theme level (perspective_themes, migration 20261203120000): it shows on the theme page under
+# "More on this theme" and moves into a thread the first night one fits. A take that fits no theme is held for Craig.
+THREAD_SORTER_VERSION = "thread-sorter-v1"
+THREAD_SORTER_STATE = "podthreads-thread-sorter"    # Modal Dict "<kind>:<id>" -> {"theme_id", "at", "version"}
+THREAD_SORTER_BATCH = 25
+MAPPING_BLOCKER = "approve the theme, question and connections"
+
+THEME_PICK_SCHEMA = {"type": "object", "properties": {"picks": {"type": "array", "items": {
+    "type": "object", "properties": {"candidate": {"type": "string"}, "theme": {"type": "string"}},
+    "required": ["candidate", "theme"], "additionalProperties": False}}},
+    "required": ["picks"], "additionalProperties": False}
+THEME_QUESTIONS_SCHEMA = {"type": "object", "properties": {"matches": {"type": "array", "items": {
+    "type": "object", "properties": {"candidate": {"type": "string"}, "question": {"type": "integer"},
+                                     "fit_score": {"type": "number"}, "reason": {"type": "string"}},
+    "required": ["candidate", "question", "fit_score", "reason"], "additionalProperties": False}}},
+    "required": ["matches"], "additionalProperties": False}
+
+
+def build_theme_pick_prompt(themes, batch):
+    listing = "\n".join(f'- {t["name"]}: {t.get("summary") or ""}' for t in themes)
+    candidates = "\n".join(f'[{c["key"]}] "{c.get("text")}" ({_attribution(c)})' for c in batch)
+    return f"""
+PROMPT VERSION: {THREAD_SORTER_VERSION}
+PodThreads themes:
+{listing}
+
+Candidate perspectives:
+{candidates}
+
+For every candidate, name the ONE theme its substance belongs to, copying the theme name exactly. A passing mention
+of a theme's keyword is not enough; choose by what the speaker is actually arguing or explaining. If the candidate
+belongs to none of these themes, answer "none". Return one pick per candidate.
+"""
+
+
+def build_theme_questions_prompt(theme, questions, batch):
+    listing = "\n".join(f'{i}. {q["question_text"]}' for i, q in enumerate(questions, 1))
+    candidates = "\n".join(f'[{c["key"]}] "{c.get("text")}" ({_attribution(c)})' for c in batch)
+    return f"""
+PROMPT VERSION: {THREAD_SORTER_VERSION}
+Theme: {theme.get("name")}
+Theme scope: {theme.get("summary") or "Not stated"}
+Published threads in this theme (numbered questions):
+{listing}
+
+Candidate perspectives:
+{candidates}
+
+For each candidate, find the ONE question above its words speak to best, if any. A candidate belongs when the
+speaker's words speak to that specific question: they answer it, give evidence or a mechanism that bears on it,
+describe a concrete example of it, or complicate it. Sharing keywords, a company name, or the broad theme is not
+enough. Leaving a candidate out is a correct answer when no question fits.
+
+fit_score: 0.9 or higher when the words directly answer the question; about 0.75 for a clear, substantive
+contribution; about 0.6 when relevant but partial. Do not return anything below 0.6.
+
+reason: one plain sentence of at most 25 words for the editor, saying what the words contribute to the
+question. No praise, no hype, no "this quote", no restating the question.
+"""
+
+
+def thread_sorter_pool(supabase):
+    """Perspectives in no thread: live ones, and approved takes that are neither published nor mapped. Also returns
+    every approved, unpublished take (mapped or not) for the publish step."""
+    linked = {r["quote_id"] for r in _select_all(lambda: supabase.table("conversation_take_links").select("quote_id"))}
+    live = _select_all(lambda: supabase.table("reader_perspectives_v1").select(
+        "id,text,guest_id,speaker_name,speaker_title,speaker_company,podcast_name,episode_date").order("id"))
+    staged = _select_all(lambda: supabase.table("test_quotes").select(
+        f"id,{PUBLISH_FIELDS},podcast_name,date_published").eq("approval_status", "approved").order("id"))
+    pool = [{**r, "kind": "published"} for r in live if r["id"] not in linked]
+    for r in staged:
+        if r.get("mapping_review_status") == "approved":
+            continue
+        pool.append({**r, "kind": "staged", "text": r.get("quote_text"), "episode_date": str(r.get("date_published") or "")[:10]})
+    return pool, staged
+
+
+def sort_new_perspectives(supabase, pool, themes, questions, state, max_new):
+    """Theme pick, then the best question in that theme, for perspectives the sorter has not read yet. Files each
+    question fit of 0.6 or higher as a thread suggestion (private to the editor). Returns counts."""
+    from concurrent.futures import ThreadPoolExecutor
+    from openai import OpenAI
+    fresh = [p for p in pool if f'{p["kind"]}:{p["id"]}' not in state][:max_new]
+    report = {"read": len(fresh), "no_theme": 0, "suggested": 0}
+    if not fresh:
+        return report
+    client = OpenAI(api_key=os.environ["OPENAI_API_KEY"])
+    by_name = {t["name"].casefold(): t for t in themes}
+    for i, p in enumerate(fresh):
+        p["key"] = f"P{i + 1}"
+    batches = [fresh[i:i + THREAD_SORTER_BATCH] for i in range(0, len(fresh), THREAD_SORTER_BATCH)]
+
+    def pick(batch):
+        result = call_openai_structured(client, model=os.environ.get("OPENAI_THREAD_SORTER_THEME_MODEL", "gpt-5.4-mini"),
+            system_prompt=THREAD_MATCH_SYSTEM_PROMPT, user_prompt=build_theme_pick_prompt(themes, batch),
+            schema_name="theme_picks", schema=THEME_PICK_SCHEMA, reasoning_effort="low", max_output_tokens=4000)
+        return {str(x["candidate"]).strip("[] "): by_name.get(str(x["theme"]).strip().casefold()) for x in result.get("picks") or []}
+
+    with ThreadPoolExecutor(max_workers=4) as pool_exec:
+        theme_of = {k: v for found in pool_exec.map(pick, batches) for k, v in found.items()}
+    per_theme = {}
+    for p in fresh:
+        t = theme_of.get(p["key"])
+        p["theme_id"] = t["id"] if t else None
+        if t:
+            per_theme.setdefault(t["id"], []).append(p)
+        else:
+            report["no_theme"] += 1
+
+    prior = {(r["question_id"], r.get("quote_id") or r.get("test_quote_id"))
+             for r in _select_all(lambda: supabase.table("thread_match_suggestions").select("question_id,quote_id,test_quote_id"))}
+    model = os.environ.get("OPENAI_EDITORIAL_MODEL", "gpt-5.6-sol")
+    jobs = []
+    for theme_id, members in per_theme.items():
+        qs = questions.get(theme_id) or []
+        if qs:
+            jobs += [(theme_id, qs, members[i:i + THREAD_SORTER_BATCH]) for i in range(0, len(members), THREAD_SORTER_BATCH)]
+
+    def score(job):
+        theme_id, qs, batch = job
+        theme = next(t for t in themes if t["id"] == theme_id)
+        result = call_openai_structured(client, model=model, system_prompt=THREAD_MATCH_SYSTEM_PROMPT,
+            user_prompt=build_theme_questions_prompt(theme, qs, batch), schema_name="theme_question_matches",
+            schema=THEME_QUESTIONS_SCHEMA, reasoning_effort=os.environ.get("OPENAI_THREAD_MATCH_REASONING", "medium"),
+            max_output_tokens=6000)
+        keyed, out, seen = {c["key"]: c for c in batch}, [], set()
+        for m in result.get("matches") or []:
+            key = str(m.get("candidate") or "").strip("[] ")
+            n = int(m.get("question") or 0)
+            try:
+                fit = float(m.get("fit_score"))
+            except (TypeError, ValueError):
+                continue
+            reason = " ".join(str(m.get("reason") or "").split())
+            if key in keyed and key not in seen and 1 <= n <= len(qs) and THREAD_MATCH_MIN_SCORE <= fit <= 1 and reason:
+                seen.add(key)
+                out.append((keyed[key], qs[n - 1], round(fit, 3), reason[:400]))
+        return out
+
+    with ThreadPoolExecutor(max_workers=4) as pool_exec:
+        found = [m for part in pool_exec.map(score, jobs) for m in part]
+    for p, q, fit, reason in found:
+        if (q["id"], p["id"]) in prior:
+            continue
+        try:
+            _retry(lambda: supabase.table("thread_match_suggestions").insert({
+                "theme_id": q["theme_id"], "question_id": q["id"], "fit_score": fit, "reason": reason, "model": model,
+                "prompt_version": THREAD_SORTER_VERSION,
+                "quote_id": p["id"] if p["kind"] == "published" else None,
+                "test_quote_id": p["id"] if p["kind"] == "staged" else None}).execute())
+            report["suggested"] += 1
+        except Exception as exc:
+            print(f"thread sorter suggestion skipped ({p['id']}): {exc}")
+    for p in fresh:
+        state[f'{p["kind"]}:{p["id"]}'] = {"theme_id": p.get("theme_id"), "at": utcnow_iso(), "version": THREAD_SORTER_VERSION}
+    return report
+
+
+def sort_into_threads(supabase, apply=False, max_new=600):
+    """The nightly pass. apply=False sorts and files suggestions (private to the editor) and reports what would be
+    placed and published; apply=True also places, publishes and records theme-level perspectives."""
+    reviewer = autopilot_editor_id(supabase)
+    state = modal.Dict.from_name(THREAD_SORTER_STATE, create_if_missing=True)
+    themes = [t for t in _select_all(lambda: supabase.table("conversation_themes").select("id,name,summary,publication_status"))
+              if t["publication_status"] == "published"]
+    questions = {}
+    for q in _select_all(lambda: supabase.table("conversation_questions").select("id,theme_id,question_text,publication_status")):
+        if q["publication_status"] == "published":
+            questions.setdefault(q["theme_id"], []).append(q)
+    pool, _ = thread_sorter_pool(supabase)
+    report = {"apply": apply, "pool": len(pool)}
+    with ai_job("Thread sorter"):
+        report["sorted"] = sort_new_perspectives(supabase, pool, themes, questions, state, max_new)
+
+    # 1. place each perspective's best waiting suggestion at 0.70 or higher
+    waiting = _select_all(lambda: supabase.table("thread_match_suggestions").select(
+        "id,question_id,theme_id,fit_score,quote_id,test_quote_id").eq("status", "suggested"))
+    in_pool = {(p["kind"], p["id"]): p for p in pool}
+    best = {}
+    for s in waiting:
+        key = ("published", s["quote_id"]) if s.get("quote_id") else ("staged", s.get("test_quote_id"))
+        if key in in_pool and float(s.get("fit_score") or 0) >= THREAD_AUTO_ACCEPT_FIT:
+            if key not in best or float(s["fit_score"]) > float(best[key]["fit_score"]):
+                best[key] = s
+    by_question = {}
+    for (kind, pid), s in best.items():
+        p = in_pool[(kind, pid)]
+        by_question.setdefault(s["question_id"], []).append({"kind": kind, "id": pid, "fit_score": s["fit_score"], "match_id": s["id"],
+            "theme_id": s["theme_id"], "text": p.get("text"), "speaker_name": p.get("speaker_name")})
+    report["placeable"] = len(best)
+    report["placeable_speaker_verified"] = sum(1 for k in best if speaker_is_verified(in_pool[k].get("speaker_name"), in_pool[k].get("guest_id")))
+    report["placed"] = 0
+    if apply and reviewer:
+        with ai_job("Thread sorter"):
+            for rows in by_question.values():
+                report["placed"] += auto_accept_thread_matches(supabase, rows, reviewer).get("auto_accepted", 0)
+
+    # 2. publish every approved take with nothing left to fix; theme level when only the thread is missing
+    try:
+        supabase.table("perspective_themes").select("quote_id").limit(1).execute()
+        theme_level = True
+    except Exception:
+        theme_level = False
+    report["theme_level_available"] = theme_level
+    _, staged = thread_sorter_pool(supabase)
+    ready, theme_only, held_no_theme = [], [], 0
+    for r in staged:
+        blockers = publish_blockers(r)
+        if not blockers:
+            ready.append(r)
+        elif blockers == [MAPPING_BLOCKER]:
+            theme_id = (state.get(f'staged:{r["id"]}') or {}).get("theme_id")
+            if theme_id:
+                theme_only.append((r, theme_id))
+            else:
+                held_no_theme += 1
+    report.update({"publish_ready": len(ready), "publish_theme_level": len(theme_only), "held_no_theme": held_no_theme,
+                   "published": 0, "published_theme_level": 0, "publish_failed": []})
+    if apply:
+        for r in ready:
+            result = promote_quote_to_production.local(r["id"], reviewer)
+            if result.get("success"):
+                report["published"] += 1
+            else:
+                report["publish_failed"].append({"id": r["id"], "error": str(result.get("error"))[:200]})
+        if theme_level:
+            for r, theme_id in theme_only:
+                try:
+                    quote_id = _retry(lambda: supabase.rpc("promote_curated_quote", {"p_quote_id": r["id"], "p_reviewer_id": reviewer}).execute()).data
+                    _retry(lambda: supabase.table("perspective_themes").upsert({"quote_id": quote_id, "theme_id": theme_id,
+                        "source": "thread_sorter", "model": os.environ.get("OPENAI_THREAD_SORTER_THEME_MODEL", "gpt-5.4-mini"),
+                        "prompt_version": THREAD_SORTER_VERSION, "updated_at": utcnow_iso()}).execute())
+                    report["published_theme_level"] += 1
+                except Exception as exc:
+                    report["publish_failed"].append({"id": r["id"], "error": str(exc)[:200]})
+            # live perspectives in no thread carry their theme too
+            linked = {r["quote_id"] for r in _select_all(lambda: supabase.table("conversation_take_links").select("quote_id"))}
+            tagged = {r["quote_id"] for r in _select_all(lambda: supabase.table("perspective_themes").select("quote_id"))}
+            rows = []
+            for p in pool:
+                theme_id = (state.get(f'{p["kind"]}:{p["id"]}') or {}).get("theme_id")
+                if p["kind"] == "published" and theme_id and p["id"] not in linked and p["id"] not in tagged:
+                    rows.append({"quote_id": p["id"], "theme_id": theme_id, "source": "thread_sorter",
+                                 "prompt_version": THREAD_SORTER_VERSION})
+            for i in range(0, len(rows), 200):
+                _retry(lambda: supabase.table("perspective_themes").upsert(rows[i:i + 200]).execute())
+            report["live_theme_tagged"] = len(rows)
+    print(f"AUDIT thread_sorter {json.dumps(report)[:1500]}")
+    return report
+
+
+@app.function(image=image, secrets=[my_secret], timeout=3600, cpu=2)
+def run_thread_sorter(apply: bool = False, max_new: int = 600):
+    from supabase import create_client
+    return sort_into_threads(create_client(os.environ["SUPABASE_URL"], os.environ["SUPABASE_KEY"]), apply=apply, max_new=max_new)
+
+
 def _slugify(text):
     base = re.sub(r"[^a-z0-9]+", "-", str(text or "").lower()).strip("-")[:80]
     return f"{base}-{hashlib.md5(' '.join(str(text or '').split()).lower().encode()).hexdigest()[:8]}"
@@ -7262,6 +7526,10 @@ def daily_autopilot():
         print("speaker autopilot", json.dumps(run_speaker_autopilot(supabase, autopilot_editor_id(supabase))))
     with ai_job("Editor screen"):
         print("editor screen", json.dumps(run_editor_screen(supabase)))
+    try:   # Dec 3: every unthreaded perspective is sorted into its best standing question; ready takes are published
+        print("thread sorter", json.dumps(sort_into_threads(supabase, apply=True))[:2000])
+    except Exception as exc:
+        print("thread sorter failed:", exc)
     try:   # a video that went up after its episode was processed; the caption relay then checks the timing
         print("playlist videos", json.dumps({k: v for k, v in attach_playlist_videos(supabase, dry_run=False).items() if k != "items"}))
     except Exception as exc:
